@@ -1,0 +1,9 @@
+recovery
+recovery_gpu
+find_words
+get_full_indices
+test_check
+test_fixed
+test_shuffle
+verify_full
+*.o
