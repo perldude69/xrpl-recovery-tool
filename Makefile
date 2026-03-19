@@ -1,25 +1,26 @@
 CC = g++
 HIPCC = hipcc
 CFLAGS = -O3 -Wall
+HIPCFLAGS = -O3 --offload-arch=gfx1103 -D__HIP_PLATFORM_AMD__
 LDFLAGS = -lssl -lcrypto -lpthread -lsecp256k1
+HIPLDFLAGS = -lssl -lcrypto -lpthread -lsecp256k1
 
 TARGET = recovery
-GPU_TARGET = recovery_gpu
-GPU_FULL_TARGET = recovery_gpu_full
-SRC = recovery.cpp
+CPU_SRC = recovery.cpp
 GPU_SRC = recovery_gpu.hip
-GPU_FULL_SRC = recovery_gpu_full.hip
+CPU_OBJ = recovery.o
+GPU_OBJ = recovery_gpu.o
 
 all: $(TARGET)
 
-$(TARGET): $(SRC)
-	$(CC) $(CFLAGS) $(SRC) -o $(TARGET) $(LDFLAGS)
+$(TARGET): $(CPU_OBJ) $(GPU_OBJ)
+	$(HIPCC) $(CPU_OBJ) $(GPU_OBJ) -o $(TARGET) $(HIPLDFLAGS)
 
-gpu: $(GPU_SRC)
-	$(HIPCC) -O3 $(GPU_SRC) -o $(GPU_TARGET) $(LDFLAGS)
+$(CPU_OBJ): $(CPU_SRC)
+	$(CC) $(CFLAGS) -c $(CPU_SRC) -o $(CPU_OBJ)
 
-gpu_full: $(GPU_FULL_SRC)
-	$(HIPCC) -O3 $(GPU_FULL_SRC) -o $(GPU_FULL_TARGET) $(LDFLAGS)
+$(GPU_OBJ): $(GPU_SRC)
+	$(HIPCC) $(HIPCFLAGS) -c $(GPU_SRC) -o $(GPU_OBJ)
 
 clean:
-	rm -f $(TARGET) $(GPU_TARGET) $(GPU_FULL_TARGET)
+	rm -f $(TARGET) $(CPU_OBJ) $(GPU_OBJ)

@@ -13,15 +13,19 @@
 #include <cstring>
 #include <random>
 #include <unordered_map>
+#include <condition_variable>
+#include <queue>
 #include <openssl/evp.h>
 #include <openssl/sha.h>
 #include <openssl/rand.h>
 #include <openssl/hmac.h>
 #include <secp256k1.h>
 #include "wordlist.h"
+#include "recovery_gpu.h"
 
 using namespace std;
 
+// --- Global State ---
 mutex cout_mtx;
 atomic<bool> found(false);
 atomic<uint64_t> tested(0);
@@ -47,6 +51,17 @@ struct WorkerContext {
     }
 };
 
+struct HitBatch {
+    vector<int> base_indices;
+    vector<int> x_positions;
+    vector<pair<int, int>> hits;
+};
+
+queue<HitBatch> work_queue;
+mutex queue_mtx;
+condition_variable queue_cv;
+atomic<bool> producer_done(false);
+
 // --- XRPL Address Utils (Base58) ---
 const char* ALPHABET = "rpshnaf39wBUDNEGHJKLM4PQRST7VWXYZ2bcdeCg65jkm8oFqi1tuvAxyz";
 
@@ -58,7 +73,6 @@ vector<uint8_t> base58_decode(const string& input) {
         for (int i = 0; i < 58; i++) map[(uint8_t)ALPHABET[i]] = i;
         init = true;
     }
-
     vector<uint8_t> bytes = {0};
     for (char c : input) {
         int value = map[(uint8_t)c];
@@ -74,58 +88,15 @@ vector<uint8_t> base58_decode(const string& input) {
             carry >>= 8;
         }
     }
-    
     int zero_count = 0;
     for (char c : input) {
         if (c == ALPHABET[0]) zero_count++;
         else break;
     }
-    
     if (bytes.size() > 1 && bytes.back() == 0) bytes.pop_back();
     for (int i = 0; i < zero_count; i++) bytes.push_back(0);
     reverse(bytes.begin(), bytes.end());
     return bytes;
-}
-
-string base58_encode(const vector<uint8_t>& input) {
-    if (input.empty()) return "";
-    string res;
-    vector<uint8_t> digits(input.size() * 138 / 100 + 1, 0);
-    size_t digits_len = 1;
-    for (uint8_t b : input) {
-        uint32_t carry = b;
-        for (size_t j = 0; j < digits_len; j++) {
-            carry += (uint32_t)digits[j] << 8;
-            digits[j] = carry % 58;
-            carry /= 58;
-        }
-        while (carry) {
-            digits[digits_len++] = carry % 58;
-            carry /= 58;
-        }
-    }
-    for (uint8_t b : input) {
-        if (b == 0) res += ALPHABET[0];
-        else break;
-    }
-    for (size_t i = 0; i < digits_len; i++) {
-        res += ALPHABET[digits[digits_len - 1 - i]];
-    }
-    return res;
-}
-
-string account_id_to_address(const vector<uint8_t>& account_id) {
-    vector<uint8_t> payload = {0x00}; 
-    payload.insert(payload.end(), account_id.begin(), account_id.end());
-    uint8_t hash1[SHA256_DIGEST_LENGTH];
-    SHA256(payload.data(), payload.size(), hash1);
-    uint8_t hash2[SHA256_DIGEST_LENGTH];
-    SHA256(hash1, SHA256_DIGEST_LENGTH, hash2);
-    payload.push_back(hash2[0]);
-    payload.push_back(hash2[1]);
-    payload.push_back(hash2[2]);
-    payload.push_back(hash2[3]);
-    return base58_encode(payload);
 }
 
 struct ExtendedKey {
@@ -161,10 +132,8 @@ bool derive_child_reused(const ExtendedKey& parent, uint32_t index, ExtendedKey&
     data[data_len++] = (index >> 16) & 0xFF;
     data[data_len++] = (index >> 8) & 0xFF;
     data[data_len++] = index & 0xFF;
-
     uint8_t I[64];
     hmac_sha512(parent.chain_code, 32, data, data_len, I);
-
     memcpy(child.priv_key, parent.priv_key, 32);
     if (!secp256k1_ec_seckey_tweak_add(ctx.secp_ctx, child.priv_key, I)) return false;
     memcpy(child.chain_code, I + 32, 32);
@@ -181,26 +150,21 @@ void derive_account_id(const vector<int>& indices, uint8_t* out_id, WorkerContex
         offset += len;
         if (i < 23) mnemonic[offset++] = ' ';
     }
-
     uint8_t seed[64];
     PKCS5_PBKDF2_HMAC(mnemonic, offset, (const unsigned char*)"mnemonic", 8, 2048, EVP_sha512(), 64, seed);
-
     ExtendedKey master;
     uint8_t I[64];
     hmac_sha512((uint8_t*)"Bitcoin seed", 12, seed, 64, I);
     memcpy(master.priv_key, I, 32);
     memcpy(master.chain_code, I + 32, 32);
-
     ExtendedKey m44h, m144h, m0h, m0;
     derive_child_reused(master, 0x80000000 | 44, m44h, ctx);
     derive_child_reused(m44h, 0x80000000 | 144, m144h, ctx);
     derive_child_reused(m144h, 0x80000000 | 0, m0h, ctx);
     derive_child_reused(m0h, 0, m0, ctx);
     derive_child_reused(m0, 0, master, ctx);
-
     uint8_t pub[33];
     get_public_key_reused(master.priv_key, pub, ctx);
-
     uint8_t sha[SHA256_DIGEST_LENGTH];
     SHA256(pub, 33, sha);
     unsigned int len;
@@ -209,10 +173,45 @@ void derive_account_id(const vector<int>& indices, uint8_t* out_id, WorkerContex
     EVP_DigestFinal_ex(ctx.ripemd_ctx, out_id, &len);
 }
 
+void verifier_thread(const uint8_t* target_id) {
+    WorkerContext ctx;
+    while (true) {
+        HitBatch batch;
+        {
+            unique_lock<mutex> lock(queue_mtx);
+            queue_cv.wait(lock, []{ return !work_queue.empty() || producer_done || found; });
+            if (found || (producer_done && work_queue.empty())) return;
+            batch = std::move(work_queue.front());
+            work_queue.pop();
+        }
+        for (auto& hit : batch.hits) {
+            if (found) break;
+            vector<int> local_indices = batch.base_indices;
+            int n = batch.x_positions.size();
+            local_indices[batch.x_positions[n-1]] = hit.second;
+            if (n > 1) local_indices[batch.x_positions[n-2]] = hit.first;
+            uint8_t current_id[20];
+            derive_account_id(local_indices, current_id, ctx);
+            if (memcmp(current_id, target_id, 20) == 0) {
+                lock_guard<mutex> lock(cout_mtx);
+                if (!found) {
+                    cout << "\nMatch Found!" << endl;
+                    cout << "Mnemonic: ";
+                    for (int i = 0; i < 24; i++) cout << BIP39_WORDS[local_indices[i]] << (i == 23 ? "" : " ");
+                    cout << endl;
+                    found = true;
+                    queue_cv.notify_all();
+                }
+                return;
+            }
+        }
+    }
+}
+
 // --- BIP39 Fast Checksum ---
 struct WordBitPos {
     int byte_idx;
-    int bit_offset; // bits from left in the first byte
+    int bit_offset;
 };
 WordBitPos bit_positions[24];
 
@@ -226,20 +225,12 @@ void precompute_bit_positions() {
 void update_entropy(uint8_t* entropy, int word_pos, int word_idx) {
     int byte_idx = bit_positions[word_pos].byte_idx;
     int bit_offset = bit_positions[word_pos].bit_offset;
-
-    // A word has 11 bits. It can span 2 or 3 bytes.
-    // Clear the 11 bits first
     uint32_t mask = 0x7FF;
     uint32_t val = word_idx & 0x7FF;
-
-    // Load 3 bytes into a 32-bit register (big endian)
     uint32_t chunk = (entropy[byte_idx] << 16) | (entropy[byte_idx + 1] << 8) | entropy[byte_idx + 2];
-    
-    // Shift mask to the correct position within the 24 bits
     int shift = 24 - 11 - bit_offset;
     chunk &= ~(mask << shift);
     chunk |= (val << shift);
-
     entropy[byte_idx] = (chunk >> 16) & 0xFF;
     entropy[byte_idx + 1] = (chunk >> 8) & 0xFF;
     entropy[byte_idx + 2] = chunk & 0xFF;
@@ -248,11 +239,9 @@ void update_entropy(uint8_t* entropy, int word_pos, int word_idx) {
 bool check_checksum_fast(uint8_t* entropy, EVP_MD_CTX* sha256_ctx) {
     uint8_t hash[SHA256_DIGEST_LENGTH];
     unsigned int hash_len;
-    
     EVP_DigestInit_ex(sha256_ctx, EVP_sha256(), NULL);
     EVP_DigestUpdate(sha256_ctx, entropy, 32);
     EVP_DigestFinal_ex(sha256_ctx, hash, &hash_len);
-    
     return entropy[32] == hash[0];
 }
 
@@ -276,19 +265,48 @@ void brute_force_recursive(vector<int>& local_indices, const vector<int>& x_posi
         tested++;
         return;
     }
-    
-    // Save state of entropy bytes we are about to modify
     int pos = x_positions[x_idx];
     int byte_idx = bit_positions[pos].byte_idx;
     uint8_t saved_bytes[3];
     memcpy(saved_bytes, local_entropy + byte_idx, 3);
-
     for (int i = 0; i < 2048; i++) {
         if (found) return;
         local_indices[pos] = i;
         update_entropy(local_entropy, pos, i);
         brute_force_recursive(local_indices, x_positions, x_idx + 1, target_id, local_entropy, ctx);
-        // Restore entropy for next sibling
+        memcpy(local_entropy + byte_idx, saved_bytes, 3);
+    }
+}
+
+void brute_force_gpu_recursive(vector<int>& local_indices, const vector<int>& x_positions, int x_idx, const uint8_t* target_id, uint8_t* local_entropy) {
+    if (found) return;
+    int remaining = x_positions.size() - x_idx;
+    if (remaining <= 2) {
+        WordPlug p1 = { bit_positions[x_positions[x_idx]].byte_idx, bit_positions[x_positions[x_idx]].bit_offset };
+        WordPlug p2 = { 0, 0 };
+        bool is_one = (remaining == 1);
+        if (!is_one) p2 = { bit_positions[x_positions[x_idx+1]].byte_idx, bit_positions[x_positions[x_idx+1]].bit_offset };
+        auto hits = brute_force_gpu_chunk(local_entropy, p1, p2, is_one);
+        if (!hits.empty()) {
+            unique_lock<mutex> lock(queue_mtx);
+            // Back-pressure: wait if queue is too large (> 5000 batches)
+            queue_cv.wait(lock, []{ return work_queue.size() < 5000 || found; });
+            if (found) return;
+            work_queue.push({local_indices, x_positions, std::move(hits)});
+            queue_cv.notify_all();
+        }
+        tested += (is_one ? 2048 : 4194304);
+        return;
+    }
+    int pos = x_positions[x_idx];
+    int byte_idx = bit_positions[pos].byte_idx;
+    uint8_t saved_bytes[3];
+    memcpy(saved_bytes, local_entropy + byte_idx, 3);
+    for (int i = 0; i < 2048; i++) {
+        if (found) return;
+        local_indices[pos] = i;
+        update_entropy(local_entropy, pos, i);
+        brute_force_gpu_recursive(local_indices, x_positions, x_idx + 1, target_id, local_entropy);
         memcpy(local_entropy + byte_idx, saved_bytes, 3);
     }
 }
@@ -296,68 +314,56 @@ void brute_force_recursive(vector<int>& local_indices, const vector<int>& x_posi
 void print_usage(const char* prog) {
     cerr << "XRPL 24-Word Mnemonic Recovery Tool (Optimized)" << endl;
     cerr << "-----------------------------------------------" << endl;
-    cerr << "Usage: " << prog << " <address> <word1> <word2> ... <word24>" << endl;
-    cerr << "       " << prog << " -t <number> (Simulate recovery with <number> missing words)" << endl;
+    cerr << "Usage: " << prog << " [options] <address> <word1> <word2> ... <word24>" << endl;
+    cerr << "Options:" << endl;
+    cerr << "  -g, --gpu          Use AMD GPU (ROCm) for recovery" << endl;
+    cerr << "  -t, --test <num>   Simulate recovery with <num> missing words" << endl;
 }
 
 int main(int argc, char** argv) {
+    bool use_gpu = false;
+    int arg_offset = 1;
+    if (argc < 2) { print_usage(argv[0]); return 1; }
+    string first_arg = argv[1];
+    if (first_arg == "-g" || first_arg == "--gpu") {
+        use_gpu = true; arg_offset++;
+        if (argc < arg_offset + 1) { print_usage(argv[0]); return 1; }
+    }
     precompute_bit_positions();
     for (int i = 0; i < 2048; i++) {
         word_to_idx_map[BIP39_WORDS[i]] = i;
         word_lengths[i] = strlen(BIP39_WORDS[i]);
     }
-
-    if (argc < 2) {
-        print_usage(argv[0]);
-        return 1;
-    }
-
     uint8_t target_account_id[20];
     vector<int> mnemonic_indices(24, 0);
     vector<int> x_positions;
-
-    string arg1 = argv[1];
-    if (arg1 == "-t" || arg1 == "--test") {
-        if (argc < 3) { cerr << "Specify number of missing words." << endl; return 1; }
-        int num_missing = stoi(argv[2]);
-        uint8_t test_entropy[32] = {0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07,
-                                    0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f,
-                                    0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17,
-                                    0x18, 0x19, 0x1a, 0x1b, 0x1c, 0x1d, 0x1e, 0x1f};
-        uint8_t hash[SHA256_DIGEST_LENGTH];
-        SHA256(test_entropy, 32, hash);
+    string cmd_arg = argv[arg_offset];
+    if (cmd_arg == "-t" || cmd_arg == "--test") {
+        if (argc < arg_offset + 2) { cerr << "Specify number of missing words." << endl; return 1; }
+        int num_missing = stoi(argv[arg_offset + 1]);
+        uint8_t test_entropy[32]; RAND_bytes(test_entropy, 32);
+        uint8_t hash[SHA256_DIGEST_LENGTH]; SHA256(test_entropy, 32, hash);
         vector<uint8_t> bits;
-        for (int i = 0; i < 32; i++) {
-            for (int j = 7; j >= 0; j--) bits.push_back((test_entropy[i] >> j) & 1);
-        }
+        for (int i = 0; i < 32; i++) for (int j = 7; j >= 0; j--) bits.push_back((test_entropy[i] >> j) & 1);
         for (int j = 7; j >= 0; j--) bits.push_back((hash[0] >> j) & 1);
-        
         vector<int> full_indices;
         for (int i = 0; i < 24; i++) {
             int idx = 0;
             for (int j = 0; j < 11; j++) idx = (idx << 1) | bits[i * 11 + j];
             full_indices.push_back(idx);
         }
-
         WorkerContext ctx;
         derive_account_id(full_indices, target_account_id, ctx);
         cout << "--- TEST MODE ---" << endl;
         cout << "Test Target ID: ";
         for(int i=0; i<20; i++) printf("%02x", target_account_id[i]);
         cout << endl;
-        cout << "Full Mnemonic:  ";
-        for (int i = 0; i < 24; i++) cout << BIP39_WORDS[full_indices[i]] << " ";
-        cout << endl;
-
-        vector<int> pos(24);
-        iota(pos.begin(), pos.end(), 0);
-        mt19937 g(12345);  // Fixed seed 12345
-        shuffle(pos.begin(), pos.end(), g);
-
         mnemonic_indices = full_indices;
+        vector<int> pos(24); iota(pos.begin(), pos.end(), 0);
+        random_device rd; mt19937 g(rd()); shuffle(pos.begin(), pos.end(), g);
         for (int i = 0; i < num_missing; i++) {
             x_positions.push_back(pos[i]);
-            mnemonic_indices[pos[i]] = 0; // Clear for base entropy
+            mnemonic_indices[pos[i]] = 0;
         }
         sort(x_positions.begin(), x_positions.end());
         cout << "Obscured:      ";
@@ -368,78 +374,81 @@ int main(int argc, char** argv) {
         }
         cout << endl << "-----------------" << endl;
     } else {
-        if (argc < 26) { print_usage(argv[0]); return 1; }
-        string target_address = argv[1];
-        vector<uint8_t> decoded = base58_decode(target_address);
-        if (decoded.size() < 25) {
-            cerr << "Invalid XRPL address." << endl; return 1;
+        if (argc != arg_offset + 25) {
+            if (argc > arg_offset + 25) cerr << "Error: Too many arguments (" << argc << "). Note that '*' is a shell wildcard; use 'x' or quote '*' as '*'.\n" << endl;
+            print_usage(argv[0]); return 1;
         }
+        string target_address = argv[arg_offset];
+        vector<uint8_t> decoded = base58_decode(target_address);
+        if (decoded.size() < 25) { cerr << "Invalid XRPL address." << endl; return 1; }
         memcpy(target_account_id, decoded.data() + 1, 20);
-
         for (int i = 0; i < 24; i++) {
-            string w = argv[i + 2];
-            if (w == "x") {
-                x_positions.push_back(i);
-                mnemonic_indices[i] = 0;
+            string w = argv[arg_offset + i + 1];
+            if (w == "x" || w == "*") {
+                x_positions.push_back(i); mnemonic_indices[i] = 0;
             } else {
-                if (word_to_idx_map.find(w) == word_to_idx_map.end()) {
-                    cerr << "Unknown word: " << w << endl; return 1;
-                }
+                if (word_to_idx_map.find(w) == word_to_idx_map.end()) { cerr << "Unknown word: " << w << endl; return 1; }
                 mnemonic_indices[i] = word_to_idx_map[w];
             }
         }
     }
-
-    // Precompute base entropy
-    uint8_t base_entropy[33];
-    memset(base_entropy, 0, 33);
-    for (int i = 0; i < 24; i++) {
-        update_entropy(base_entropy, i, mnemonic_indices[i]);
+    if (use_gpu) {
+        if (x_positions.empty()) return 0;
+        uint8_t base_ent[64]; memset(base_ent, 0, sizeof(base_ent));
+        for (int i = 0; i < 24; i++) update_entropy(base_ent, i, mnemonic_indices[i]);
+        auto start_time = chrono::steady_clock::now();
+        unsigned int num_verifiers = thread::hardware_concurrency();
+        vector<thread> verifiers;
+        for(unsigned int i=0; i<num_verifiers; i++) verifiers.emplace_back(verifier_thread, target_account_id);
+        thread monitor([&]() {
+            while (!found && !producer_done) {
+                this_thread::sleep_for(chrono::seconds(1));
+                auto now = chrono::steady_clock::now();
+                auto elapsed = chrono::duration_cast<chrono::seconds>(now - start_time).count();
+                if (elapsed > 0) {
+                    lock_guard<mutex> lock(cout_mtx);
+                    cout << "\rTested: " << tested.load() << " (" << tested.load() / elapsed << "/s) | Queue: " << work_queue.size() << " batches... " << flush;
+                }
+            }
+        });
+        brute_force_gpu_recursive(mnemonic_indices, x_positions, 0, target_account_id, base_ent);
+        producer_done = true; queue_cv.notify_all();
+        for(auto& v : verifiers) if(v.joinable()) v.join();
+        if (monitor.joinable()) monitor.join();
+        return 0;
     }
-
+    uint8_t base_entropy[64]; memset(base_entropy, 0, sizeof(base_entropy));
+    for (int i = 0; i < 24; i++) update_entropy(base_entropy, i, mnemonic_indices[i]);
     auto start_time = chrono::steady_clock::now();
     unsigned int num_threads = thread::hardware_concurrency();
     vector<thread> workers;
-
     int first_x_pos = x_positions.empty() ? -1 : x_positions[0];
     vector<int> remaining_x = x_positions.empty() ? vector<int>() : vector<int>(x_positions.begin() + 1, x_positions.end());
-
     if (x_positions.empty()) {
-        WorkerContext ctx;
-        uint8_t current_id[20];
+        WorkerContext ctx; uint8_t current_id[20];
         if (check_checksum_fast(base_entropy, ctx.sha256_ctx)) {
             derive_account_id(mnemonic_indices, current_id, ctx);
-            if (memcmp(current_id, target_account_id, 20) == 0) {
-                cout << "Match Found!" << endl; return 0;
-            }
+            if (memcmp(current_id, target_account_id, 20) == 0) { cout << "Match Found!" << endl; return 0; }
         }
         cout << "No match." << endl; return 1;
     }
-
     for (unsigned int t = 0; t < num_threads; t++) {
         active_threads++;
         workers.emplace_back([&, t, num_threads, first_x_pos, remaining_x, target_account_id, base_entropy]() {
-            WorkerContext ctx;
-            vector<int> local_indices = mnemonic_indices;
-            uint8_t local_entropy[33];
-            memcpy(local_entropy, base_entropy, 33);
-
+            WorkerContext ctx; vector<int> local_indices = mnemonic_indices;
+            uint8_t local_entropy[64]; memcpy(local_entropy, base_entropy, 64);
             for (int i = t; i < 2048; i += num_threads) {
                 if (found) break;
-                local_indices[first_x_pos] = i;
-                update_entropy(local_entropy, first_x_pos, i);
-
+                local_indices[first_x_pos] = i; update_entropy(local_entropy, first_x_pos, i);
                 if (remaining_x.empty()) {
                     if (check_checksum_fast(local_entropy, ctx.sha256_ctx)) {
-                        uint8_t current_id[20];
-                        derive_account_id(local_indices, current_id, ctx);
+                        uint8_t current_id[20]; derive_account_id(local_indices, current_id, ctx);
                         if (memcmp(current_id, target_account_id, 20) == 0) {
                             lock_guard<mutex> lock(cout_mtx);
                             if (!found) {
                                 cout << "\nMatch Found!\nMnemonic: ";
                                 for (int k = 0; k < 24; k++) cout << BIP39_WORDS[local_indices[k]] << (k == 23 ? "" : " ");
-                                cout << endl;
-                                found = true;
+                                cout << endl; found = true;
                             }
                         }
                     }
@@ -451,7 +460,6 @@ int main(int argc, char** argv) {
             active_threads--;
         });
     }
-
     while (active_threads > 0 && !found) {
         this_thread::sleep_for(chrono::seconds(1));
         auto now = chrono::steady_clock::now();
@@ -461,7 +469,6 @@ int main(int argc, char** argv) {
             cout << "\rTested: " << tested.load() << " (" << tested.load() / elapsed << "/s)..." << flush;
         }
     }
-
     for (auto& t : workers) if (t.joinable()) t.join();
     return 0;
 }

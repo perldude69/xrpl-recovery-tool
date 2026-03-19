@@ -26,18 +26,3 @@
 6. [ ] **SIMD Vectorization (AVX2 / AVX-512)**
     - **Goal:** Process multiple mnemonics per CPU core simultaneously.
     - **Task:** Rewrite the SHA-512 and HMAC logic to use SIMD instructions, allowing 4 to 8 parallel hashes per core.
-
-## Phase 4: Full GPU Pipeline Acceleration
-7. [x] **Complete Wallet Derivation on GPU**
-    - **Goal:** Scale testing to hundreds of millions of combinations per second by moving the entire wallet derivation pipeline to GPU.
-    - **Status:** IMPLEMENTED in `recovery_gpu_full.hip`
-    - **Task:**
-        - [x] Implement SHA-512 and HMAC-SHA512 in HIP/CUDA
-        - [x] Implement full PBKDF2-HMAC-SHA512 (2048 iterations) on GPU
-        - [x] Implement BIP32 key derivation (m/44'/144'/0'/0/0) on GPU
-        - [x] Implement secp256k1 point multiplication for public key derivation on GPU
-        - [x] Implement final SHA-256 and RIPEMD-160 hashing for address generation on GPU
-        - [x] Perform address comparison entirely on GPU
-        - [x] Only transfer final results (solution or match flag) back to host
-        - [ ] Optimize memory usage (constant/shared memory for wordlist) - future optimization
-        - [ ] Tune kernel launch parameters for target GPU architecture - future optimization
