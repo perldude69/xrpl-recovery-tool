@@ -45,9 +45,9 @@ struct WorkerContext {
     }
 
     ~WorkerContext() {
-        secp256k1_context_destroy(secp_ctx);
-        EVP_MD_CTX_free(ripemd_ctx);
-        EVP_MD_CTX_free(sha256_ctx);
+        if (secp_ctx) secp256k1_context_destroy(secp_ctx);
+        if (ripemd_ctx) EVP_MD_CTX_free(ripemd_ctx);
+        if (sha256_ctx) EVP_MD_CTX_free(sha256_ctx);
     }
 };
 
@@ -183,6 +183,7 @@ void verifier_thread(const uint8_t* target_id) {
             if (found || (producer_done && work_queue.empty())) return;
             batch = std::move(work_queue.front());
             work_queue.pop();
+            queue_cv.notify_all(); // For back-pressure
         }
         for (auto& hit : batch.hits) {
             if (found) break;
@@ -197,7 +198,7 @@ void verifier_thread(const uint8_t* target_id) {
                 if (!found) {
                     cout << "\nMatch Found!" << endl;
                     cout << "Mnemonic: ";
-                    for (int i = 0; i < 24; i++) cout << BIP39_WORDS[local_indices[i]] << (i == 23 ? "" : " ");
+                    for (int k = 0; k < 24; k++) cout << BIP39_WORDS[local_indices[k]] << (k == 23 ? "" : " ");
                     cout << endl;
                     found = true;
                     queue_cv.notify_all();
@@ -282,20 +283,18 @@ void brute_force_gpu_recursive(vector<int>& local_indices, const vector<int>& x_
     if (found) return;
     int remaining = x_positions.size() - x_idx;
     if (remaining <= 2) {
-        WordPlug p1 = { bit_positions[x_positions[x_idx]].byte_idx, bit_positions[x_positions[x_idx]].bit_offset };
-        WordPlug p2 = { 0, 0 };
-        bool is_one = (remaining == 1);
-        if (!is_one) p2 = { bit_positions[x_positions[x_idx+1]].byte_idx, bit_positions[x_positions[x_idx+1]].bit_offset };
-        auto hits = brute_force_gpu_chunk(local_entropy, p1, p2, is_one);
+        WordPlug p1 = { x_positions[x_idx], bit_positions[x_positions[x_idx]].byte_idx, bit_positions[x_positions[x_idx]].bit_offset };
+        WordPlug p2 = { 0, 0, 0 };
+        if (remaining > 1) p2 = { x_positions[x_idx+1], bit_positions[x_positions[x_idx+1]].byte_idx, bit_positions[x_positions[x_idx+1]].bit_offset };
+        auto hits = brute_force_gpu_chunk(local_entropy, p1, p2, (remaining == 1));
         if (!hits.empty()) {
             unique_lock<mutex> lock(queue_mtx);
-            // Back-pressure: wait if queue is too large (> 5000 batches)
             queue_cv.wait(lock, []{ return work_queue.size() < 5000 || found; });
             if (found) return;
             work_queue.push({local_indices, x_positions, std::move(hits)});
             queue_cv.notify_all();
         }
-        tested += (is_one ? 2048 : 4194304);
+        tested += (remaining == 1 ? 2048 : 4194304);
         return;
     }
     int pos = x_positions[x_idx];
