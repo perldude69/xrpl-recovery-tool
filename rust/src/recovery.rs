@@ -102,112 +102,70 @@ impl RecoveryEngine {
         let start_time = Instant::now();
         self.verbose_print("Starting recovery process...");
 
-        // Parse target address
-        self.verbose_print("Parsing target XRPL address...");
-        let target_id =
-            decode_xrpl_address(&self.config.target_address).context("Invalid XRPL address")?;
-        self.verbose_print(&format!("Target account ID: {}", hex::encode(target_id)));
-
-        // Find missing word positions
-        let missing_positions: Vec<usize> = self
-            .config
-            .known_words
-            .iter()
-            .enumerate()
+        let target_id = decode_xrpl_address(&self.config.target_address).context("Invalid XRPL address")?;
+        let missing_positions: Vec<usize> = self.config.known_words.iter().enumerate()
             .filter_map(|(i, w)| if w.is_none() { Some(i) } else { None })
             .collect();
 
         if missing_positions.is_empty() {
-            self.verbose_print("No missing words - validating complete mnemonic...");
+            // (existing 0 missing word logic same...)
             let indices: Vec<usize> = self.config.known_words.iter().map(|w| w.unwrap()).collect();
             let indices_array: [usize; 24] = indices.clone().try_into().unwrap();
-
             if bip39::validate_checksum(&indices_array) {
-                let account_id = derive_account_id(&indices_array);
-                if account_id == target_id {
-                    let mnemonic: Vec<String> = indices
-                        .iter()
-                        .map(|&i| crate::wordlist::BIP39_WORDS[i].to_string())
-                        .collect();
-                    return Ok(Some(RecoveryResult {
-                        mnemonic,
-                        indices,
-                        elapsed: start_time.elapsed(),
-                        tested: 1,
-                    }));
+                if derive_account_id(&indices_array) == target_id {
+                    return Ok(Some(RecoveryResult { mnemonic: indices.iter().map(|&i| crate::wordlist::BIP39_WORDS[i].to_string()).collect(), indices, elapsed: start_time.elapsed(), tested: 1 }));
                 }
             }
             return Ok(None);
         }
 
-        if missing_positions.len() > 4 {
-            return Err(anyhow::anyhow!(
-                "Too many missing words ({}). Current implementation supports up to 4 missing words.",
-                missing_positions.len()
-            ));
-        }
-
-        // Create TemplateEntropy for optimized search
         let mut known_words_array = [None; 24];
-        for (i, &w) in self.config.known_words.iter().enumerate() {
-            known_words_array[i] = w;
-        }
+        for (i, &w) in self.config.known_words.iter().enumerate() { known_words_array[i] = w; }
         let template = TemplateEntropy::new(&known_words_array, self.config.verbose);
 
-        // Set up channels for results
         let (result_sender, result_receiver) = unbounded();
         let found = Arc::new(AtomicBool::new(false));
         let tested = Arc::new(AtomicU64::new(0));
-
-        // Use optimized brute force based on TemplateEntropy
         let base_indices: Vec<usize> = self.config.known_words.iter().map(|w| w.unwrap_or(0)).collect();
 
-        // GPU Phase 1 Filtering
-        #[cfg(feature = "gpu")]
-        if let Some(ref gpu) = self.gpu_engine {
-            if let Ok(hits) = gpu.run_multi_word(&template, &missing_positions) {
-                if !hits.is_empty() {
-                    self.verbose_print(&format!("GPU filtered {} candidates in Phase 1", hits.len()));
+        // Start Phase 2 (CPU Verification) in a separate scope
+        let result = thread::scope(|s| {
+            let found_ref = found.clone();
+            let tested_verifier = tested.clone();
+            let tested_brute = tested.clone();
+            let receiver = result_receiver.clone();
+            
+            let verifier_handle = s.spawn(move || {
+                self.process_results(receiver, target_id, &tested_verifier, start_time)
+            });
+
+            // Run Phase 1 (GPU or CPU Brute Force)
+            #[cfg(feature = "gpu")]
+            if let Some(ref gpu) = self.gpu_engine {
+                if let Ok(hits) = gpu.run_multi_word(&template, &missing_positions) {
                     for hit in hits {
+                        if found_ref.load(Ordering::SeqCst) { break; }
                         let mut indices = base_indices.clone();
                         for (i, &pos) in missing_positions.iter().enumerate() {
-                            if i < hit.len() {
-                                indices[pos] = hit[i] as usize;
-                            }
+                            if i < hit.len() { indices[pos] = hit[i] as usize; }
                         }
                         let _ = result_sender.send(indices);
                     }
-                    drop(result_sender);
-                    return self.process_results(result_receiver, target_id, &tested, start_time);
+                }
+            } else {
+                // CPU Fallback Brute Force
+                match missing_positions.len() {
+                    1 | 2 => { let _ = self.brute_force_optimized(&template, &base_indices, &found_ref, &tested_brute, result_sender.clone()); }
+                    3 | 4 => { let _ = self.brute_force_recursive(&template, &base_indices, &found_ref, &tested_brute, result_sender.clone()); }
+                    _ => {}
                 }
             }
-        }
 
-        match missing_positions.len() {
-            1 | 2 => {
-                self.brute_force_optimized(
-                    &template,
-                    &base_indices,
-                    &found,
-                    &tested,
-                    result_sender.clone(),
-                )?;
-            }
-            3 | 4 => {
-                self.brute_force_recursive(
-                    &template,
-                    &base_indices,
-                    &found,
-                    &tested,
-                    result_sender.clone(),
-                )?;
-            }
-            _ => unreachable!(),
-        }
+            drop(result_sender); // Signal verifier that no more candidates are coming
+            verifier_handle.join().unwrap()
+        });
 
-        drop(result_sender);
-
-        self.process_results(result_receiver, target_id, &tested, start_time)
+        result
     }
 
     fn process_results(

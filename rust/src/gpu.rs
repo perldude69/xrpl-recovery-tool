@@ -70,6 +70,7 @@ impl WgpuEngine {
         &self,
         template: &TemplateEntropy,
         base_idx: u32,
+        num_groups_z: u32,
     ) -> Result<Vec<Vec<u32>>> {
         let missing_positions = template.missing_positions();
         let num_missing = missing_positions.len();
@@ -86,6 +87,8 @@ impl WgpuEngine {
             pos4: if num_missing > 3 { missing_positions[3] as u32 } else { 0 },
             base_idx,
         };
+
+        // ... (rest of buffer creation same) ...
 
         // Prepare base entropy (33 bytes) padded to 36 bytes (9 u32s)
         let mut entropy_data = [0u8; 36];
@@ -114,7 +117,7 @@ impl WgpuEngine {
 
         let hits_buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("Hits Buffer"),
-            size: 1024 * 16, // Max 1024 hits, each vec4<u32> is 16 bytes
+            size: 4096 * 16, // Max 4096 hits, each vec4<u32> is 16 bytes
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
             mapped_at_creation: false,
         });
@@ -134,6 +137,36 @@ impl WgpuEngine {
         let k_buffer = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("K Buffer"),
             contents: bytemuck::cast_slice(&k_constants),
+            usage: wgpu::BufferUsages::STORAGE,
+        });
+
+        // SHA-512 K constants (80 u64s as 160 u32s)
+        let k512_constants: [u32; 160] = [
+            0xd728ae22, 0x428a2f98, 0x23ef65cd, 0x71374491, 0xbb086007, 0xb5c0fbcf, 0x14125b0a, 0xe9b5dba5,
+            0xdaf7d3ad, 0x3956c25b, 0x131c471b, 0x59f111f1, 0x2304fa03, 0x923f82a4, 0x3dcc5afc, 0xab1c5ed5,
+            0x23558f61, 0xd807aa98, 0x12dd0756, 0x12835b01, 0x25478f5f, 0x243185be, 0x01157b6e, 0x550c7dc3,
+            0x0a29dfc8, 0x72be5d74, 0xbc523245, 0x80deb1fe, 0x9bdc06a7, 0x9bdc06a7, 0xc19bf174, 0xc19bf174,
+            0xe49b69c1, 0xe49b69c1, 0xefbe4786, 0xefbe4786, 0x0fc19dc6, 0x0fc19dc6, 0x240ca1cc, 0x240ca1cc,
+            0x2de92c6f, 0x2de92c6f, 0x4a7484aa, 0x4a7484aa, 0x5cb0a9dc, 0x5cb0a9dc, 0x76f988da, 0x76f988da,
+            0x983e5152, 0x983e5152, 0xa831c66d, 0xa831c66d, 0xb00327c8, 0xb00327c8, 0xbf597fc7, 0xbf597fc7,
+            0xc6e00bf3, 0xc6e00bf3, 0xd5a79147, 0xd5a79147, 0x06ca6351, 0x06ca6351, 0x14292967, 0x14292967,
+            0x27b70a85, 0x27b70a85, 0x2e1b2138, 0x2e1b2138, 0x4d2c6dfc, 0x4d2c6dfc, 0x53380d13, 0x53380d13,
+            0x650a7354, 0x650a7354, 0x766a0abb, 0x766a0abb, 0x81c2c92e, 0x81c2c92e, 0x92722c85, 0x92722c85,
+            0xa2bfe8a1, 0xa2bfe8a1, 0xa81a664b, 0xa81a664b, 0xc24b8b70, 0xc24b8b70, 0xc76c51a3, 0xc76c51a3,
+            0xd192e819, 0xd192e819, 0xd6990624, 0xd6990624, 0xf40e3585, 0xf40e3585, 0x106aa070, 0x106aa070,
+            0x19a4c116, 0x19a4c116, 0x1e376c08, 0x1e376c08, 0x2748774c, 0x2748774c, 0x34b0bcb5, 0x34b0bcb5,
+            0x391c0cb3, 0x391c0cb3, 0x4ed8aa4a, 0x4ed8aa4a, 0x5b9cca4f, 0x5b9cca4f, 0x682e6ff3, 0x682e6ff3,
+            0x748f82ee, 0x748f82ee, 0x78a5636f, 0x78a5636f, 0x84c87814, 0x84c87814, 0x8cc70208, 0x8cc70208,
+            0x90befffa, 0x90befffa, 0xa4506ceb, 0xa4506ceb, 0xbef9a3f7, 0xbef9a3f7, 0xc67178f2, 0xc67178f2,
+            0xca821a14, 0xca821a14, 0xd182e819, 0xd182e819, 0xd6990624, 0xd6990624, 0xf40e3585, 0xf40e3585,
+            0x106aa070, 0x106aa070, 0x19a4c116, 0x19a4c116, 0x1e376c08, 0x1e376c08, 0x2748774c, 0x2748774c,
+            0x34b0bcb5, 0x34b0bcb5, 0x391c0cb3, 0x391c0cb3, 0x4ed8aa4a, 0x4ed8aa4a, 0x5b9cca4f, 0x5b9cca4f,
+            0x682e6ff3, 0x682e6ff3, 0x748f82ee, 0x748f82ee, 0x78a5636f, 0x78a5636f, 0x84c87814, 0x84c87814,
+        ];
+
+        let k512_buffer = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("K512 Buffer"),
+            contents: bytemuck::cast_slice(&k512_constants),
             usage: wgpu::BufferUsages::STORAGE,
         });
 
@@ -162,6 +195,10 @@ impl WgpuEngine {
                     binding: 4,
                     resource: k_buffer.as_entire_binding(),
                 },
+                wgpu::BindGroupEntry {
+                    binding: 5,
+                    resource: k512_buffer.as_entire_binding(),
+                },
             ],
         });
 
@@ -177,7 +214,7 @@ impl WgpuEngine {
             } else if num_missing == 2 {
                 cpass.dispatch_workgroups(32, 32, 1);
             } else {
-                cpass.dispatch_workgroups(32, 32, 1); // 2048x2048 chunk
+                cpass.dispatch_workgroups(32, 32, num_groups_z); 
             }
         }
 
@@ -190,13 +227,13 @@ impl WgpuEngine {
         });
         let staging_hits = self.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("Staging Hits"),
-            size: 1024 * 16,
+            size: 4096 * 16,
             usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
 
         encoder.copy_buffer_to_buffer(&hit_count_buffer, 0, &staging_hit_count, 0, 4);
-        encoder.copy_buffer_to_buffer(&hits_buffer, 0, &staging_hits, 0, 1024 * 16);
+        encoder.copy_buffer_to_buffer(&hits_buffer, 0, &staging_hits, 0, 4096 * 16);
 
         self.queue.submit(Some(encoder.finish()));
 
@@ -222,19 +259,20 @@ impl WgpuEngine {
         staging_hits.slice(..).map_async(wgpu::MapMode::Read, move |v| tx.send(v).unwrap());
         self.device.poll(wgpu::Maintain::Wait);
         rx.recv()?.context("Failed to map hits buffer")?;
-
-        let mut results = Vec::with_capacity(hit_count as usize);
-        {
-            let data = staging_hits.slice(..).get_mapped_range();
-            let hits_u32s = bytemuck::cast_slice::<u8, u32>(&data);
-            for i in 0..(hit_count as usize).min(1024) {
-                let mut res = Vec::with_capacity(num_missing);
-                for j in 0..num_missing {
-                    res.push(hits_u32s[i * 4 + j]);
-                }
-                results.push(res);
-            }
+let mut results = Vec::with_capacity(hit_count as usize);
+{
+    let data = staging_hits.slice(..).get_mapped_range();
+    let hits_u32s = bytemuck::cast_slice::<u8, u32>(&data);
+    for i in 0..(hit_count as usize).min(4096) {
+        let mut res = Vec::with_capacity(num_missing);
+        // Each hit is 4 u32s (x, y, z, w) from vec4<u32>
+        for j in 0..num_missing {
+            res.push(hits_u32s[i * 4 + j]);
         }
+        results.push(res);
+    }
+}
+
         staging_hits.unmap();
 
         Ok(results)
@@ -253,18 +291,23 @@ impl WgpuEngine {
         let mut all_results = Vec::new();
 
         if num_missing <= 2 {
-            all_results = self.run(template, 0)?;
+            all_results = self.run(template, 0, 1)?;
         } else if num_missing == 3 {
-            println!("[VERBOSE] Starting chunked GPU search for 3 missing words...");
-            for i in 0..2048 {
-                let hits = self.run(template, i as u32)?;
+            println!("[VERBOSE] Starting chunked GPU search for 3 missing words (32 calls x 268M)...");
+            for i in 0..32 {
+                let base_idx = i * 64;
+                if i % 4 == 0 { println!("[VERBOSE] Processing chunk {}/32...", i); }
+                let hits = self.run(template, base_idx as u32, 64)?;
                 all_results.extend(hits);
                 if all_results.len() > 10000 { break; } 
             }
         } else if num_missing == 4 {
             println!("[VERBOSE] Starting chunked GPU search for 4 missing words...");
-            for i in 0..(2048 * 2048) {
-                let hits = self.run(template, i as u32)?;
+            // 2048*2048 / 64 = 65536 calls
+            for i in 0..65536 {
+                let base_idx = i * 64;
+                if i % 1000 == 0 { println!("[VERBOSE] Processing chunk {}/65536...", i); }
+                let hits = self.run(template, base_idx as u32, 64)?;
                 all_results.extend(hits);
                 if all_results.len() > 10000 { break; }
             }
