@@ -53,6 +53,29 @@ impl RecoveryEngine {
         }
     }
 
+    /// Calculate the byte offset of each word in the final mnemonic string.
+    /// This is used to determine which words fall into which SHA-512 block (128-byte boundary).
+    fn calculate_word_offsets(&self) -> Vec<usize> {
+        let mut offsets = Vec::with_capacity(24);
+        let mut current_offset = 0;
+        
+        for (i, maybe_idx) in self.config.known_words.iter().enumerate() {
+            offsets.push(current_offset);
+            // Use average length (8) for unknown words to estimate, 
+            // but in BIP39 we know exact lengths once we pick a word.
+            let word_len = if let Some(idx) = maybe_idx {
+                crate::wordlist::BIP39_WORDS[*idx].len()
+            } else {
+                8 // conservative estimate for unknown
+            };
+            current_offset += word_len;
+            if i < 23 {
+                current_offset += 1; // space
+            }
+        }
+        offsets
+    }
+
     pub fn with_config(config: RecoveryConfig) -> Self {
         #[cfg(feature = "gpu")]
         let gpu_engine = if let Some(ref gpu_type) = config.gpu_type {
@@ -142,18 +165,19 @@ impl RecoveryEngine {
         // GPU Phase 1 Filtering
         #[cfg(feature = "gpu")]
         if let Some(ref gpu) = self.gpu_engine {
-            if let Ok(Some(hits)) = gpu.run_phase1(&template) {
-                self.verbose_print(&format!("GPU filtered {} candidates in Phase 1", hits.len()));
-                for (idx1, idx2) in hits {
-                    let mut indices = base_indices.clone();
-                    indices[missing_positions[0]] = idx1 as usize;
-                    if missing_positions.len() > 1 {
-                        indices[missing_positions[1]] = idx2 as usize;
+            if let Ok(hits) = gpu.run_multi_word(&template, &missing_positions) {
+                if !hits.is_empty() {
+                    self.verbose_print(&format!("GPU filtered {} candidates in Phase 1", hits.len()));
+                    for hit in hits {
+                        let mut indices = base_indices.clone();
+                        for (i, &pos) in missing_positions.iter().enumerate() {
+                            indices[pos] = hit[i] as usize;
+                        }
+                        let _ = result_sender.send(indices);
                     }
-                    let _ = result_sender.send(indices);
+                    drop(result_sender);
+                    return self.process_results(result_receiver, target_id, &tested, start_time);
                 }
-                drop(result_sender);
-                return self.process_results(result_receiver, target_id, &tested, start_time);
             }
         }
 

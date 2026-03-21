@@ -12,6 +12,8 @@ pub struct GpuConfig {
     pub pos1: u32,
     pub pos2: u32,
     pub pos3: u32,
+    pub pos4: u32,
+    pub base_idx: u32,
 }
 
 /// Pure Rust GPU engine using wgpu
@@ -64,19 +66,25 @@ impl WgpuEngine {
         })
     }
 
-    pub fn run(&self, template: &TemplateEntropy) -> Result<Vec<(u32, u32)>> {
+    pub fn run(
+        &self,
+        template: &TemplateEntropy,
+        base_idx: u32,
+    ) -> Result<Vec<Vec<u32>>> {
         let missing_positions = template.missing_positions();
         let num_missing = missing_positions.len();
         
-        if num_missing == 0 || num_missing > 2 {
-            return Err(anyhow::anyhow!("WGPU engine supports 1-2 missing words"));
+        if num_missing == 0 || num_missing > 4 {
+            return Err(anyhow::anyhow!("WGPU engine supports 1-4 missing words"));
         }
 
         let gpu_config = GpuConfig {
             num_missing: num_missing as u32,
             pos1: missing_positions[0] as u32,
             pos2: if num_missing > 1 { missing_positions[1] as u32 } else { 0 },
-            pos3: 0,
+            pos3: if num_missing > 2 { missing_positions[2] as u32 } else { 0 },
+            pos4: if num_missing > 3 { missing_positions[3] as u32 } else { 0 },
+            base_idx,
         };
 
         // Prepare base entropy (33 bytes) padded to 36 bytes (9 u32s)
@@ -106,7 +114,7 @@ impl WgpuEngine {
 
         let hits_buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("Hits Buffer"),
-            size: 1024 * 8, // Max 1024 hits, each vec2<u32> is 8 bytes
+            size: 1024 * 16, // Max 1024 hits, each vec4<u32> is 16 bytes
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
             mapped_at_creation: false,
         });
@@ -164,9 +172,9 @@ impl WgpuEngine {
             cpass.set_pipeline(&self.compute_pipeline);
             cpass.set_bind_group(0, &bind_group, &[]);
             let workgroups = if num_missing == 1 {
-                (2048 + 255) / 256
+                (2048 + 63) / 64
             } else {
-                (4194304 + 255) / 256
+                (4194304 + 63) / 64
             };
             cpass.dispatch_workgroups(workgroups, 1, 1);
         }
@@ -180,13 +188,13 @@ impl WgpuEngine {
         });
         let staging_hits = self.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("Staging Hits"),
-            size: 1024 * 8,
+            size: 1024 * 16,
             usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
 
         encoder.copy_buffer_to_buffer(&hit_count_buffer, 0, &staging_hit_count, 0, 4);
-        encoder.copy_buffer_to_buffer(&hits_buffer, 0, &staging_hits, 0, 1024 * 8);
+        encoder.copy_buffer_to_buffer(&hits_buffer, 0, &staging_hits, 0, 1024 * 16);
 
         self.queue.submit(Some(encoder.finish()));
 
@@ -218,12 +226,53 @@ impl WgpuEngine {
             let data = staging_hits.slice(..).get_mapped_range();
             let hits_u32s = bytemuck::cast_slice::<u8, u32>(&data);
             for i in 0..(hit_count as usize).min(1024) {
-                results.push((hits_u32s[i * 2], hits_u32s[i * 2 + 1]));
+                let mut res = Vec::with_capacity(num_missing);
+                for j in 0..num_missing {
+                    res.push(hits_u32s[i * 4 + j]);
+                }
+                results.push(res);
             }
         }
         staging_hits.unmap();
 
         Ok(results)
+    }
+
+    pub fn run_multi_word(
+        &self,
+        template: &TemplateEntropy,
+        missing_positions: &[usize],
+    ) -> Result<Vec<Vec<u32>>> {
+        let num_missing = missing_positions.len();
+        if num_missing == 0 || num_missing > 4 {
+            return Err(anyhow::anyhow!("WGPU engine supports 1-4 missing words"));
+        }
+
+        let mut all_results = Vec::new();
+
+        if num_missing <= 2 {
+            all_results = self.run(template, 0)?;
+        } else if num_missing == 3 {
+            // Fix 1st word, GPU handles 2nd and 3rd
+            println!("[VERBOSE] Starting chunked GPU search for 3 missing words...");
+            for i in 0..2048 {
+                if i % 100 == 0 { println!("[VERBOSE] Processing chunk {}/2048...", i); }
+                let hits = self.run(template, i as u32)?;
+                all_results.extend(hits);
+                if all_results.len() > 5000 { break; } // Safety limit
+            }
+        } else if num_missing == 4 {
+            // Fix 1st and 2nd words, GPU handles 3rd and 4th
+            println!("[VERBOSE] Starting chunked GPU search for 4 missing words...");
+            for i in 0..(2048 * 2048) {
+                if i % 1000 == 0 { println!("[VERBOSE] Processing chunk {}/{}...", i, 2048*2048); }
+                let hits = self.run(template, i as u32)?;
+                all_results.extend(hits);
+                if all_results.len() > 5000 { break; } // Safety limit
+            }
+        }
+        
+        Ok(all_results)
     }
 }
 
@@ -262,11 +311,15 @@ impl GpuEngine {
         self.wgpu_engine.is_some() || self.cpp_tool_path.is_some()
     }
 
-    pub fn run_phase1(&self, template: &TemplateEntropy) -> Result<Option<Vec<(u32, u32)>>> {
+    pub fn run_multi_word(
+        &self,
+        template: &TemplateEntropy,
+        missing_positions: &[usize],
+    ) -> Result<Vec<Vec<u32>>> {
         if let Some(ref wgpu) = self.wgpu_engine {
-            return Ok(Some(wgpu.run(template)?));
+            return wgpu.run_multi_word(template, missing_positions);
         }
-        Ok(None)
+        Ok(Vec::new())
     }
 
     pub fn call_cpp_tool(
