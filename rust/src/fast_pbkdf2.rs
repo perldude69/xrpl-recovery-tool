@@ -1,7 +1,4 @@
-use hmac::Hmac;
-use pbkdf2::pbkdf2;
 use sha2::{Digest, Sha512};
-use sha2::digest::core_api::{CoreProxy, BlockSizeUser};
 use crate::wordlist::BIP39_WORDS;
 
 /// Optimized mnemonic string builder that uses a pre-allocated byte buffer.
@@ -28,7 +25,15 @@ impl FastMnemonicBuilder {
         for (i, &pos) in self.missing_positions.iter().enumerate() {
             indices[pos] = guesses[i];
         }
-        
+        self.build_from_indices(&indices)
+    }
+
+    /// Build mnemonic directly from full indices array.
+    pub fn build_with_guesses_from_indices(&mut self, indices: &[usize; 24]) -> &[u8] {
+        self.build_from_indices(indices)
+    }
+
+    fn build_from_indices(&mut self, indices: &[usize; 24]) -> &[u8] {
         let mut offset = 0;
         for (i, &idx) in indices.iter().enumerate() {
             let bytes = self.word_bytes[idx];

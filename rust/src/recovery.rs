@@ -8,7 +8,8 @@ use std::time::{Duration, Instant};
 use crate::bip39;
 #[cfg(feature = "gpu")]
 use crate::gpu::GpuEngine;
-use crate::key_derivation::{derive_account_id, derive_account_id_with_context};
+use crate::fast_pbkdf2::FastMnemonicBuilder;
+use crate::key_derivation::derive_account_id;
 use crate::template_entropy::TemplateEntropy;
 use crate::utils::decode_xrpl_address;
 
@@ -194,12 +195,26 @@ impl RecoveryEngine {
         let num_threads = self.config.num_threads;
         let (match_sender, match_receiver) = crossbeam_channel::unbounded();
 
+        // Create base indices for builder
+        let base_indices: [usize; 24] = self.config.known_words.iter()
+            .map(|w| w.unwrap_or(0))
+            .collect::<Vec<_>>()
+            .try_into()
+            .unwrap();
+        
+        let missing_positions: Vec<usize> = self.config.known_words.iter()
+            .enumerate()
+            .filter(|(_, w)| w.is_none())
+            .map(|(i, _)| i)
+            .collect();
+
         thread::scope(|s| {
             for _ in 0..num_threads {
                 let receiver = result_receiver.clone();
                 let found = found.clone();
                 let match_sender = match_sender.clone();
                 let target_id = target_id;
+                let mut builder = FastMnemonicBuilder::new(&base_indices, &missing_positions);
 
                 s.spawn(move || {
                     use secp256k1::Secp256k1;
@@ -209,7 +224,8 @@ impl RecoveryEngine {
                         if found.load(Ordering::SeqCst) { break; }
 
                         let indices_array: [usize; 24] = indices.clone().try_into().unwrap();
-                        let account_id = derive_account_id_with_context(&indices_array, &secp);
+                        let mnemonic_bytes = builder.build_with_guesses_from_indices(&indices_array);
+                        let account_id = crate::key_derivation::derive_account_id_from_bytes(mnemonic_bytes, &secp);
                         
                         if account_id == target_id {
                             found.store(true, Ordering::SeqCst);
@@ -378,7 +394,6 @@ impl RecoveryEngine {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::wordlist::BIP39_WORDS;
 
     #[test]
     fn test_recovery_engine_creation() {

@@ -16,16 +16,6 @@ pub struct ExtendedKey {
 
 /// Derive XRPL account ID from 24-word mnemonic indices
 pub fn derive_account_id(indices: &[usize; 24]) -> [u8; 20] {
-    let secp = Secp256k1::new();
-    derive_account_id_with_context(indices, &secp)
-}
-
-/// Derive XRPL account ID using a provided Secp256k1 context
-pub fn derive_account_id_with_context(
-    indices: &[usize; 24],
-    secp: &Secp256k1<secp256k1::All>,
-) -> [u8; 20] {
-    // Build mnemonic string
     let mut mnemonic = String::with_capacity(512);
     for (i, &idx) in indices.iter().enumerate() {
         mnemonic.push_str(BIP39_WORDS[idx]);
@@ -33,10 +23,19 @@ pub fn derive_account_id_with_context(
             mnemonic.push(' ');
         }
     }
+    
+    let secp = Secp256k1::new();
+    derive_account_id_from_bytes(mnemonic.as_bytes(), &secp)
+}
 
+/// Derive XRPL account ID from mnemonic bytes using a provided Secp256k1 context
+pub fn derive_account_id_from_bytes(
+    mnemonic_bytes: &[u8],
+    secp: &Secp256k1<secp256k1::All>,
+) -> [u8; 20] {
     // PBKDF2-HMAC-SHA512 to get seed
     let mut seed = [0u8; 64];
-    let _ = pbkdf2::<Hmac<Sha512>>(mnemonic.as_bytes(), b"mnemonic", 2048, &mut seed);
+    let _ = pbkdf2::<Hmac<Sha512>>(mnemonic_bytes, b"mnemonic", 2048, &mut seed);
 
     // HMAC-SHA512 to get master key
     let mut mac = Hmac::<Sha512>::new_from_slice(b"Bitcoin seed").unwrap();
