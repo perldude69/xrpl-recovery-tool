@@ -165,18 +165,23 @@ impl WgpuEngine {
             ],
         });
 
-        // Dispatch
+        // Dispatch using 2D grid to avoid 65535 limit
         let mut encoder = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
         {
             let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor { label: None });
             cpass.set_pipeline(&self.compute_pipeline);
             cpass.set_bind_group(0, &bind_group, &[]);
-            let workgroups = if num_missing == 1 {
-                (2048 + 63) / 64
+            
+            // Grid layout: 
+            // x dimension handles 2048 words (32 groups of 64)
+            // y dimension handles the rest
+            if num_missing == 1 {
+                cpass.dispatch_workgroups(32, 1, 1);
             } else {
-                (4194304 + 63) / 64
-            };
-            cpass.dispatch_workgroups(workgroups, 1, 1);
+                // For 2+ words, x=32 groups (2048 threads), y=32 groups (2048 threads)
+                // Total 2048 * 2048 = 4,194,304 threads
+                cpass.dispatch_workgroups(32, 32, 1);
+            }
         }
 
         // Copy results back

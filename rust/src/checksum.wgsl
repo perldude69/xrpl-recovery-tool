@@ -93,7 +93,7 @@ fn sha256_check(entropy: ptr<function, array<u32, 9>>) -> bool {
 
 @compute @workgroup_size(64)
 fn main(@builtin(global_invocation_id) global_id: vec3<u32>) {
-    let tid = global_id.x;
+    let tid = global_id.y * 2048u + global_id.x;
     
     // Support 1-4 missing words by mapping global ID to indices
     var indices = array<u32, 4>(0u, 0u, 0u, 0u);
