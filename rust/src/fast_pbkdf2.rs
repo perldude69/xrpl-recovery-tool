@@ -1,6 +1,7 @@
-use hmac::{Hmac, Mac};
+use hmac::Hmac;
 use pbkdf2::pbkdf2;
 use sha2::{Digest, Sha512};
+use sha2::digest::core_api::{CoreProxy, BlockSizeUser};
 use crate::wordlist::BIP39_WORDS;
 
 /// Optimized mnemonic string builder that uses a pre-allocated byte buffer.
@@ -50,10 +51,8 @@ pub struct FastPbkdf2 {
 }
 
 impl FastPbkdf2 {
-    /// Create a new precomputed PBKDF2 engine for a specific mnemonic.
     pub fn new(mnemonic: &[u8]) -> Self {
         // BIP39: mnemonic is the key. 
-        // If key > 128 bytes (block size), key = SHA512(key).
         let key = if mnemonic.len() > 128 {
             let mut h = Sha512::new();
             h.update(mnemonic);
@@ -83,36 +82,37 @@ impl FastPbkdf2 {
         Self { inner_state, outer_state }
     }
 
-    /// Optimized derivation using precomputed states.
-    /// Standard PBKDF2 loop: U_i = HMAC(K, U_{i-1})
     pub fn derive(&self, salt: &[u8], iterations: u32, output: &mut [u8; 64]) {
-        // PBKDF2 block 1 (we only need 64 bytes for seed)
-        let mut salt_plus_int = Vec::with_capacity(salt.len() + 4);
-        salt_plus_int.extend_from_slice(salt);
-        salt_plus_int.extend_from_slice(&1u32.to_be_bytes());
+        // PBKDF2 requires 64 bytes for seed. HMAC-SHA512 already produces 64 bytes.
+        // First iteration: U_1 = HMAC(K, Salt || 0001)
+        let mut inner = self.inner_state.clone();
+        inner.update(salt);
+        inner.update(&1u32.to_be_bytes());
+        let inner_res = inner.finalize();
 
-        let mut u = self.hmac_step(&salt_plus_int);
-        let mut res = u;
+        let mut outer = self.outer_state.clone();
+        outer.update(&inner_res);
+        let mut u = outer.finalize();
+        
+        let mut res = [0u8; 64];
+        res.copy_from_slice(&u);
 
+        // Subsequent iterations: U_i = HMAC(K, U_{i-1})
         for _ in 1..iterations {
-            u = self.hmac_step(&u);
+            let mut inner = self.inner_state.clone();
+            inner.update(&u);
+            let inner_res = inner.finalize();
+
+            let mut outer = self.outer_state.clone();
+            outer.update(&inner_res);
+            u = outer.finalize();
+
             for j in 0..64 {
                 res[j] ^= u[j];
             }
         }
 
         output.copy_from_slice(&res);
-    }
-
-    #[inline(always)]
-    fn hmac_step(&self, data: &[u8]) -> [u8; 64] {
-        let mut inner = self.inner_state.clone();
-        inner.update(data);
-        let inner_res = inner.finalize();
-
-        let mut outer = self.outer_state.clone();
-        outer.update(&inner_res);
-        outer.finalize().into()
     }
 }
 
