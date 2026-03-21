@@ -124,7 +124,7 @@ mod tests {
     #[test]
     fn test_pbkdf2() {
         let mut seed = [0u8; 64];
-        pbkdf2::<Hmac<Sha512>>(b"test", b"mnemonic", 2048, &mut seed);
+        let _ = pbkdf2::<Hmac<Sha512>>(b"test", b"mnemonic", 2048, &mut seed);
         // Just ensure it runs without panic
     }
 }

@@ -1,4 +1,5 @@
 pub mod bip39;
+pub mod fast_pbkdf2;
 #[cfg(feature = "gpu")]
 pub mod gpu;
 pub mod key_derivation;

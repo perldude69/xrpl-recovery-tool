@@ -492,14 +492,12 @@ mod tests {
 
     #[test]
     fn test_template_entropy_update() {
-        let mut template_data = [0u8; 33];
-        let known_positions = [false; 24];
+        let template_data = [0u8; 33];
         let bit_positions = BIT_POSITIONS;
 
         // Test updating position 0 with word index 100
         let mut entropy = TemplateEntropy {
             data: template_data,
-            known_positions,
             bit_positions,
             known_count: 0,
             missing_count: 24,
