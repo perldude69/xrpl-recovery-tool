@@ -166,8 +166,6 @@ impl WgpuEngine {
         });
 
         // Dispatch using massive 2D grid to avoid 65535 limit per dimension
-        // We use x=2048 (32 groups), y up to 65535 groups.
-        // Total per call = 2048 * 65535 * 64 = 8.5 Billion potential (if y was max)
         let mut encoder = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
         {
             let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor { label: None });
@@ -175,15 +173,11 @@ impl WgpuEngine {
             cpass.set_bind_group(0, &bind_group, &[]);
             
             if num_missing == 1 {
-                cpass.dispatch_workgroups(32, 1, 1); // 2048 threads
+                cpass.dispatch_workgroups(32, 1, 1); 
             } else if num_missing == 2 {
-                cpass.dispatch_workgroups(32, 32, 1); // 2048 * 2048 threads
+                cpass.dispatch_workgroups(32, 32, 1);
             } else {
-                // For 3+ words, we use a large 2D grid
-                // x handles 2048 (32 groups)
-                // y handles 2048*2048 (65536 groups? NO, limit is 65535)
-                // So we do 2048 * 65535 groups max.
-                cpass.dispatch_workgroups(32, 65535, 1); 
+                cpass.dispatch_workgroups(32, 32, 1); // 2048x2048 chunk
             }
         }
 
@@ -261,27 +255,16 @@ impl WgpuEngine {
         if num_missing <= 2 {
             all_results = self.run(template, 0)?;
         } else if num_missing == 3 {
-            // 2048^3 = 8.5 Billion. 
-            // Each GPU call handles 2048 * 65535 * 64? No, workgroup size is 64.
-            // Dispatch(32, 65535) -> 32*64 = 2048 in x, 65535 in y.
-            // Total per call = 2048 * 65535 = 134 Million.
-            // Need 8.5B / 134M = ~64 calls.
-            println!("[VERBOSE] Starting massive GPU search for 3 missing words (~64 calls)...");
-            for i in 0..64 {
-                let base_idx = i * 65535;
-                if i % 8 == 0 { println!("[VERBOSE] Processing super-chunk {}/64...", i); }
-                let hits = self.run(template, base_idx as u32)?;
+            println!("[VERBOSE] Starting chunked GPU search for 3 missing words...");
+            for i in 0..2048 {
+                let hits = self.run(template, i as u32)?;
                 all_results.extend(hits);
                 if all_results.len() > 10000 { break; } 
             }
         } else if num_missing == 4 {
-            // 2048^4 = 17 Trillion. Still need many calls, but each one is maxed.
-            println!("[VERBOSE] Starting massive GPU search for 4 missing words...");
-            let total_calls = (2048u64 * 2048u64 * 2048u64 * 2048u64) / (2048 * 65535);
-            println!("[VERBOSE] Required calls: {} (This will take a while)", total_calls);
-            for i in 0..1000 { // limit for testing
-                let base_idx = i * 65535;
-                let hits = self.run(template, base_idx as u32)?;
+            println!("[VERBOSE] Starting chunked GPU search for 4 missing words...");
+            for i in 0..(2048 * 2048) {
+                let hits = self.run(template, i as u32)?;
                 all_results.extend(hits);
                 if all_results.len() > 10000 { break; }
             }
