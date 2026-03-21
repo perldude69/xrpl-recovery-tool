@@ -1,5 +1,5 @@
 // WGSL shader for BIP39 Checksum Validation
-// Optimized for 24-word mnemonics (256-bit entropy)
+// Optimized for flexibility (handles 1-4 missing words)
 
 struct Config {
     num_missing: u32,
@@ -7,7 +7,7 @@ struct Config {
     pos2: u32,
     pos3: u32,
     pos4: u32,
-    base_idx: u32, // Offset for chunked processing
+    base_idx: u32, // Super-chunk offset (each unit is ~134M combinations)
 }
 
 @group(0) @binding(0) var<uniform> config: Config;
@@ -50,8 +50,6 @@ fn update_entropy(entropy: ptr<function, array<u32, 9>>, pos: u32, word_idx: u32
 fn sha256_check(entropy: ptr<function, array<u32, 9>>) -> bool {
     var h = array<u32, 8>(0x6a09e667u, 0xbb67ae85u, 0x3c6ef372u, 0xa54ff53au, 0x510e527fu, 0x9b05688cu, 0x1f83d9abu, 0x5be0cd19u);
     var w: array<u32, 64>;
-    
-    // BIP39 entropy is 32 bytes (8 u32s)
     for (var i = 0u; i < 8u; i = i + 1u) {
         let b0 = get_entropy_byte(entropy, i * 4u);
         let b1 = get_entropy_byte(entropy, i * 4u + 1u);
@@ -59,8 +57,6 @@ fn sha256_check(entropy: ptr<function, array<u32, 9>>) -> bool {
         let b3 = get_entropy_byte(entropy, i * 4u + 3u);
         w[i] = (b0 << 24u) | (b1 << 16u) | (b2 << 8u) | b3;
     }
-    
-    // Padding
     w[8] = 0x80000000u;
     for (var i = 9u; i < 15u; i = i + 1u) { w[i] = 0u; }
     w[15] = 256u;
@@ -93,45 +89,45 @@ fn sha256_check(entropy: ptr<function, array<u32, 9>>) -> bool {
 
 @compute @workgroup_size(64)
 fn main(@builtin(global_invocation_id) global_id: vec3<u32>) {
-    let tid = global_id.y * 2048u + global_id.x;
+    // 2D grid: x handles 2048, y handles chunks
+    // For 3 words: Word1 = config.base_idx + global_id.y / 2048, Word2 = global_id.y % 2048, Word3 = global_id.x
+    // This is confusing. Let's simplify:
     
-    // Support 1-4 missing words by mapping global ID to indices
-    var indices = array<u32, 4>(0u, 0u, 0u, 0u);
     var combinations = 0u;
+    var idx = array<u32, 4>(0u, 0u, 0u, 0u);
     
     if (config.num_missing == 1u) {
-        combinations = 2048u;
-        indices[0] = tid;
+        if (global_id.x >= 2048u) { return; }
+        idx[0] = global_id.x;
     } else if (config.num_missing == 2u) {
-        combinations = 4194304u;
-        indices[0] = tid / 2048u;
-        indices[1] = tid % 2048u;
+        if (global_id.x >= 2048u || global_id.y >= 2048u) { return; }
+        idx[0] = global_id.y;
+        idx[1] = global_id.x;
     } else if (config.num_missing == 3u) {
-        combinations = 4194304u; // Process in chunks of 2 words
-        indices[0] = config.base_idx; // First word fixed per chunk
-        indices[1] = tid / 2048u;
-        indices[2] = tid % 2048u;
+        // base_idx tells us which "Word 1" we are on
+        if (global_id.x >= 2048u || global_id.y >= 2048u) { return; }
+        idx[0] = config.base_idx;
+        idx[1] = global_id.y;
+        idx[2] = global_id.x;
     } else if (config.num_missing == 4u) {
-        combinations = 4194304u;
-        // Fix first two words per chunk
-        indices[0] = config.base_idx / 2048u;
-        indices[1] = config.base_idx % 2048u;
-        indices[2] = tid / 2048u;
-        indices[3] = tid % 2048u;
+        // base_idx tells us which "Word 1 & 2" combo we are on
+        if (global_id.x >= 2048u || global_id.y >= 2048u) { return; }
+        idx[0] = config.base_idx / 2048u;
+        idx[1] = config.base_idx % 2048u;
+        idx[2] = global_id.y;
+        idx[3] = global_id.x;
     }
 
-    if (tid >= combinations) { return; }
-
     var entropy = base_entropy;
-    update_entropy(&entropy, config.pos1, indices[0]);
-    if (config.num_missing > 1u) { update_entropy(&entropy, config.pos2, indices[1]); }
-    if (config.num_missing > 2u) { update_entropy(&entropy, config.pos3, indices[2]); }
-    if (config.num_missing > 3u) { update_entropy(&entropy, config.pos4, indices[3]); }
+    update_entropy(&entropy, config.pos1, idx[0]);
+    if (config.num_missing > 1u) { update_entropy(&entropy, config.pos2, idx[1]); }
+    if (config.num_missing > 2u) { update_entropy(&entropy, config.pos3, idx[2]); }
+    if (config.num_missing > 3u) { update_entropy(&entropy, config.pos4, idx[3]); }
     
     if (sha256_check(&entropy)) {
         let count = atomicAdd(&hit_count, 1u);
         if (count < 1024u) {
-            hits[count] = vec4<u32>(indices[0], indices[1], indices[2], indices[3]);
+            hits[count] = vec4<u32>(idx[0], idx[1], idx[2], idx[3]);
         }
     }
 }

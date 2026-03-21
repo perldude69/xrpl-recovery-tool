@@ -171,7 +171,9 @@ impl RecoveryEngine {
                     for hit in hits {
                         let mut indices = base_indices.clone();
                         for (i, &pos) in missing_positions.iter().enumerate() {
-                            indices[pos] = hit[i] as usize;
+                            if i < hit.len() {
+                                indices[pos] = hit[i] as usize;
+                            }
                         }
                         let _ = result_sender.send(indices);
                     }
