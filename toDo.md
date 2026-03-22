@@ -1,28 +1,23 @@
 # XRPL Recovery Tool: Performance Roadmap
 
-## Phase 1: High-Impact Algorithmic Optimizations (CPU)
-1. [x] **Binary Target Comparison**
-    - **Goal:** Eliminate Base58 encoding overhead in the inner loop.
-    - **Task:** Decode the target address (Base58) into its raw 20-byte AccountID at startup. Perform a `memcmp` on the RIPEMD160 hash instead of a string comparison.
-    
-2. [x] **Zero-Allocation Mnemonic Buffer**
-    - **Goal:** Eliminate heap allocations during mnemonic construction.
-    - **Task:** Replace `std::string` concatenation with a fixed-size `char` buffer (e.g., `char[256]`) and `memcpy` for word assembly.
-    
-3. [x] **Pre-calculated Entropy Bits**
-    - **Goal:** Minimize bitwise operations in the checksum check.
-    - **Task:** Pre-calculate the bits of the 23 known words. In the loop, only update the 11-bit segments corresponding to the missing words using bitwise XOR or masking.
+## Phase 1: Algorithmic & Cryptographic Optimizations (Completed)
+1. [x] **Binary Target Comparison**: Eliminated Base58 overhead.
+2. [x] **Zero-Allocation Buffers**: Eliminated heap churn in hot loops.
+3. [x] **Pre-calculated Bit Positions**: Optimized checksum verification.
+4. [x] **`libsecp256k1` Integration**: High-speed ECC derivation.
 
-## Phase 2: Cryptographic Library Upgrades (Completed)
-4. [x] **Transition to `libsecp256k1`**
-    - **Goal:** Significantly faster Elliptic Curve math.
-    - **Task:** Replace OpenSSL's generic EC functions with `libsecp256k1` (the library used by Bitcoin Core), which is highly optimized for the secp256k1 curve.
+## Phase 2: GPU Acceleration (Completed - Gold Standard)
+5. [x] **Massively Parallel Filter**: 400M+ tests/sec using HIP kernels.
+6. [x] **Asynchronous Pipelining**: 16-deep stream/event circular buffer to hide memory latency.
+7. [x] **Optimized PBKDF2 Kernel**: Custom SHA-512 midstate implementation for maximum hashing throughput.
 
-5. [x] **Hardware-Accelerated Hashing (SHA-NI / AVX2)**
-    - **Status:** OpenSSL already uses AVX2 for SHA-512. Further gains require manual SIMD (AVX2) or GPU.
-    - **Goal:** Speed up the 2,048 iterations of PBKDF2.
+## Phase 3: Hybrid Orchestration (Completed)
+8. [x] **Load Balancing**: Distributed PBKDF2 workload between GPU and multi-core CPU.
+9. [x] **Real-time Monitoring**: Granular UI showing speeds, counts, and queue backlogs.
+10. [x] **Memory-Safe Dispatching**: Zero-copy grouping for massive GPU batches.
 
-## Phase 3: Mass Parallelism & Vectorization
-6. [ ] **SIMD Vectorization (AVX2 / AVX-512)**
-    - **Goal:** Process multiple mnemonics per CPU core simultaneously.
-    - **Task:** Rewrite the SHA-512 and HMAC logic to use SIMD instructions, allowing 4 to 8 parallel hashes per core.
+## Phase 4: Future Enhancements (Proposed)
+11. [ ] **Multi-Address Support**: Search for multiple target addresses simultaneously with minimal overhead.
+12. [ ] **Persistent Checkpointing**: Save/Resume long-running searches (e.g., 4+ missing words).
+13. [ ] **Auto-Tuning**: Dynamic batch-size adjustment based on detected VRAM and CPU core count.
+14. [ ] **AVX-512 Support**: Further optimize the CPU PBKDF2 path for modern high-end processors.

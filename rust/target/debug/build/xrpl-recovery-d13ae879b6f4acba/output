@@ -1,9 +1,0 @@
-cargo:rerun-if-changed=hip_wrapper/
-cargo:warning=HIP compiler found, building GPU library...
-rm -f *.o libgpu_hip.a
-hipcc -O3 -fPIC -D__HIP_PLATFORM_AMD__ -c recovery_gpu.hip -o recovery_gpu.o
-hipcc -O3 -fPIC -D__HIP_PLATFORM_AMD__ -c gpu_hip.cpp -o gpu_hip.o
-ar rcs libgpu_hip.a recovery_gpu.o gpu_hip.o
-cargo:rustc-link-search=native=hip_wrapper
-cargo:rustc-link-lib=static=gpu_hip
-cargo:warning=HIP library built but not linked - using C++ tool approach
