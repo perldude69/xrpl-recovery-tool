@@ -1,6 +1,6 @@
-# XRPL 24-Word Mnemonic Recovery Tool (Gold Standard)
+# XRPL 24-Word Mnemonic Recovery Tool
 
-A high-performance, hybrid GPU/CPU tool designed to recover missing words from a 24-word XRPL/BIP39 mnemonic phrase. This tool achieves "Gold Standard" performance, capable of testing over **400 million combinations per second** on modern AMD hardware.
+A high-performance, hybrid GPU/CPU tool designed to recover missing words from a 24-word XRPL/BIP39 mnemonic phrase. This tool achieves GPU performance, capable of testing over **400 million combinations per second** on modern AMD hardware. (AMD 780M Tested)
 
 ## Key Features
 
@@ -48,6 +48,12 @@ Simulate a recovery with 3 missing words to verify performance and accuracy:
 Replace missing words with `x`. The tool will automatically detect the number of missing words and launch the appropriate pipeline.
 ```bash
 ./recovery -g <target_address> <word1> <word2> ... <word24>
+```
+
+### Example
+Missing words a postion 1, 22 and 23.
+```bash
+./recovery -g roDamRhBrhyELQF2zKZWf5qfsXCAgEKmP x cook begin swarm face guess glory million assume zero lend raven judge medal pilot foster thumb basket share swim require x x liberty
 ```
 
 ### Real-Time Monitoring
